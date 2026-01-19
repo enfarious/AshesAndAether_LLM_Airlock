@@ -1,0 +1,411 @@
+import "dotenv/config";
+import io from "socket.io-client";
+import { EMPTY_WORLD, WorldModel } from "./airlock/WorldState.js";
+import { applyRosterDelta, EMPTY_ROSTER, normalizeRoster, ProximityRoster } from "./airlock/ProximityRoster.js";
+import { buildPerceptionPacket } from "./airlock/Perception.js";
+import { callLLM } from "./llm/LMStudioProvider.js";
+import { parseActions } from "./airlock/Actions.js";
+import { validateAndGate, DangerState } from "./airlock/Validator.js";
+
+const SERVER_URL = process.env.SERVER_URL ?? "http://localhost:3100";
+const PROTOCOL_VERSION = "1.0.0";
+const AIRLOCK_KEY = process.env.AIRLOCK_SHARED_SECRET;
+const AIRLOCK_ID = process.env.AIRLOCK_ID ?? "airlock-main";
+const AIRLOCK_NPC_ID = process.env.AIRLOCK_NPC_ID;
+const AIRLOCK_NPC_TAG = process.env.AIRLOCK_NPC_TAG;
+const NPC_FALLBACK_NAME = "Old Merchant";
+
+let world: WorldModel = { ...EMPTY_WORLD };
+let roster: ProximityRoster = { ...EMPTY_ROSTER };
+let danger: DangerState = { danger: false };
+let recentEvents: string[] = [];
+let memorySummary: string[] = [];
+let lastHeading: number | undefined;
+let lastSpeed: string | undefined;
+let lastHumanEventAt: number | undefined;
+let lastMachineEventAt: number | undefined;
+let lastInboundSource: "human" | "machine" | undefined;
+let llmRepliesSinceHuman = 0;
+let machineCooldownIndex = 0;
+let nextMachineReplyAllowedAt = 0;
+let airlockSessionId: string | undefined;
+let inhabitId: string | undefined;
+let inhabitNpcId: string | undefined;
+let inhabitDisplayName: string | undefined;
+
+const normalizeName = (value: string | undefined) =>
+	(value ?? "")
+		.toLowerCase()
+		.replace(/\s+/g, "")
+		.trim();
+
+const countHumanPlayers = (entities: Array<{ type: string; isMachine?: boolean }> | undefined) =>
+	Array.isArray(entities)
+		? entities.filter(entity => entity.type === "player" && entity.isMachine !== true).length
+		: 0;
+
+const HUMAN_ENGAGEMENT_WINDOW_MS = 90_000;
+const MACHINE_COOLDOWNS_MS = [10_000, 30_000, 60_000, 180_000];
+const RECONNECT_BASE_MS = 5_000;
+const RECONNECT_STEP_ATTEMPTS = 3;
+const RECONNECT_MAX_MS = 300_000;
+
+const findEntity = (senderId: string | undefined, senderName: string | undefined) => {
+	const channels = Object.values(roster.channels);
+	for (const channel of channels) {
+		for (const entity of channel.entities ?? []) {
+			if (senderId && entity.id === senderId) return entity;
+			if (senderName && normalizeName(entity.name) === normalizeName(senderName)) return entity;
+		}
+	}
+	return undefined;
+};
+
+const classifySender = (entity: { type: string; isMachine?: boolean } | undefined) => {
+	if (!entity) return undefined;
+	if (entity.isMachine === true) return "machine";
+	if (entity.type !== "player") return "machine";
+	return "human";
+};
+
+const allowMachineResponse = () => {
+	const now = Date.now();
+	if (llmRepliesSinceHuman < 2) {
+		llmRepliesSinceHuman += 1;
+		return true;
+	}
+
+	if (now < nextMachineReplyAllowedAt) return false;
+
+	const idx = Math.min(machineCooldownIndex, MACHINE_COOLDOWNS_MS.length - 1);
+	const cooldown = MACHINE_COOLDOWNS_MS[idx] ?? MACHINE_COOLDOWNS_MS[MACHINE_COOLDOWNS_MS.length - 1] ?? 0;
+	nextMachineReplyAllowedAt = now + cooldown;
+	machineCooldownIndex += 1;
+	llmRepliesSinceHuman += 1;
+	return true;
+};
+
+let reconnectAttempts = 0;
+let reconnectTimer: NodeJS.Timeout | undefined;
+
+const clearReconnectTimer = () => {
+	if (reconnectTimer) clearTimeout(reconnectTimer);
+	reconnectTimer = undefined;
+};
+
+const computeReconnectDelay = (attempt: number) => {
+	const tier = Math.floor((attempt - 1) / RECONNECT_STEP_ATTEMPTS);
+	const delay = RECONNECT_BASE_MS * Math.pow(2, tier);
+	return Math.min(delay, RECONNECT_MAX_MS);
+};
+
+const scheduleReconnect = (reason: string) => {
+	if (reconnectTimer) return;
+	reconnectAttempts += 1;
+	const delay = computeReconnectDelay(reconnectAttempts);
+	console.warn(
+		`[AIRLOCK] reconnect scheduled in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts}, reason=${reason})`
+	);
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = undefined;
+		socket.connect();
+	}, delay);
+};
+
+const socket = io(SERVER_URL, { transports: ["websocket"], reconnection: false });
+
+console.log(
+	`[AIRLOCK] config server=${SERVER_URL} key=${AIRLOCK_KEY ? "set" : "missing"} id=${AIRLOCK_ID}`
+);
+
+function pushEvent(e: string) {
+	recentEvents.push(e);
+	if (recentEvents.length > 50) recentEvents = recentEvents.slice(-50);
+}
+
+// --- Connect flow ---
+socket.on("connect", () => {
+	reconnectAttempts = 0;
+	clearReconnectTimer();
+	pushEvent("connected");
+	socket.emit("handshake", {
+		protocolVersion: PROTOCOL_VERSION,
+		clientType: "text",
+		clientVersion: "0.1.0",
+		capabilities: { graphics: false, audio: false, input: ["keyboard"], maxUpdateRate: 1 },
+	});
+});
+
+socket.on("handshake_ack", (data: any) => {
+	pushEvent(`handshake_ack compatible=${data?.compatible}`);
+	if (!data?.compatible) return socket.disconnect();
+
+	socket.emit("auth", {
+		method: "airlock",
+		airlockKey: AIRLOCK_KEY,
+		airlockId: AIRLOCK_ID,
+		clientVersion: "0.1.0",
+		capabilities: { llm: true, multiSession: false },
+	});
+});
+
+socket.on("auth_success", (data: any) => {
+	pushEvent("auth_success");
+
+	airlockSessionId = data?.airlockSessionId;
+	if (!airlockSessionId) {
+		pushEvent("auth_success missing airlockSessionId");
+		return;
+	}
+
+	socket.emit("inhabit_request", {
+		airlockSessionId,
+		npcId: AIRLOCK_NPC_ID,
+		npcTag: AIRLOCK_NPC_TAG,
+		intent: "companion",
+	});
+});
+
+socket.on("world_entry", async (data: any) => {
+	pushEvent("world_entry");
+
+	// This depends on your world_entry payload shape; adjust mapping as needed.
+	world = {
+		zoneId: data?.zone?.id ?? data?.zoneId,
+		zoneName: data?.zone?.name ?? data?.zoneName ?? "Unknown",
+		description: data?.zone?.description ?? data?.zoneDescription,
+		timeOfDay: data?.environment?.time ?? data?.timeOfDay,
+		weather: data?.environment?.weather ?? data?.weather,
+		lighting: data?.environment?.lighting ?? data?.lighting,
+		exits: data?.exits ?? [],
+		entities: data?.nearby?.entities ?? data?.entities ?? [],
+		heading: typeof data?.character?.heading === "number" ? data.character.heading : undefined,
+		currentSpeed: typeof data?.character?.currentSpeed === "string" ? data.character.currentSpeed : undefined,
+		availableDirections: Array.isArray(data?.textMovement?.availableDirections)
+			? data.textMovement.availableDirections
+			: undefined,
+	};
+
+	if (typeof world.heading === "number") lastHeading = world.heading;
+	if (world.currentSpeed) lastSpeed = world.currentSpeed;
+
+	await thinkOnce();
+});
+
+socket.on("inhabit_granted", (data: any) => {
+	const payload = data?.payload ?? data;
+	inhabitId = payload?.inhabitId;
+	inhabitNpcId = payload?.npcId;
+	inhabitDisplayName = payload?.displayName;
+	pushEvent(`inhabit_granted ${inhabitDisplayName ?? inhabitNpcId ?? "unknown"}`);
+});
+
+socket.on("inhabit_denied", (data: any) => {
+	pushEvent(`inhabit_denied ${data?.payload?.reason ?? data?.reason ?? "unknown"}`);
+});
+
+socket.on("inhabit_revoked", (data: any) => {
+	pushEvent(`inhabit_revoked ${data?.payload?.reason ?? data?.reason ?? "unknown"}`);
+	inhabitId = undefined;
+	inhabitNpcId = undefined;
+	inhabitDisplayName = undefined;
+});
+
+// New message type you’re proposing
+socket.on("proximity_roster", async (data: any) => {
+	roster = normalizeRoster(data);
+	if (typeof data?.payload?.dangerState === "boolean") {
+		danger = { danger: data.payload.dangerState, reason: "proximity_roster" };
+	} else if (typeof data?.dangerState === "boolean") {
+		danger = { danger: data.dangerState, reason: "proximity_roster" };
+	}
+	pushEvent(`proximity_roster say=${roster.channels.say.count} shout=${roster.channels.shout.count}`);
+	await thinkOnce();
+});
+
+socket.on("proximity_roster_delta", async (data: any) => {
+	roster = applyRosterDelta(roster, data);
+	const dangerState = data?.payload?.dangerState ?? data?.dangerState;
+	if (typeof dangerState === "boolean") {
+		danger = { danger: dangerState, reason: "proximity_roster_delta" };
+	}
+	pushEvent(`proximity_roster_delta say=${roster.channels.say.count} shout=${roster.channels.shout.count}`);
+	await thinkOnce();
+});
+
+// Optional future message
+socket.on("danger_state", (data: any) => {
+	danger = { danger: !!data?.danger, reason: data?.reason };
+	pushEvent(`danger_state=${danger.danger ? "YES" : "NO"}`);
+});
+
+const recordCommunication = (data: any) => {
+	const channel = data?.channel ?? data?.type ?? "say";
+	const sender = data?.sender ?? data?.senderName ?? "unknown";
+	const senderId = data?.senderId;
+	if (senderId && inhabitNpcId && senderId === inhabitNpcId) return;
+	if (inhabitDisplayName && normalizeName(sender) === normalizeName(inhabitDisplayName)) return;
+	const message = data?.message ?? data?.content ?? "";
+	if (!message) return;
+
+	const entity = findEntity(senderId, sender);
+	const senderKind = classifySender(entity);
+	if (senderKind === "human") {
+		lastHumanEventAt = Date.now();
+		lastInboundSource = "human";
+		llmRepliesSinceHuman = 0;
+		machineCooldownIndex = 0;
+		nextMachineReplyAllowedAt = 0;
+	} else if (senderKind === "machine") {
+		lastMachineEventAt = Date.now();
+		lastInboundSource = "machine";
+	}
+	pushEvent(`chat ${channel} ${sender}: ${message}`);
+};
+
+socket.on("chat", (data: any) => {
+	recordCommunication(data);
+});
+
+socket.on("communication", (data: any) => {
+	recordCommunication(data);
+});
+
+async function thinkOnce() {
+	// Don't spam: only think if there is someone to interact with OR you have queued events
+	const anyoneAround =
+		roster.channels.say.count +
+		roster.channels.shout.count +
+		roster.channels.emote.count +
+		roster.channels.cfh.count >
+		0;
+
+	const playersInSay = countHumanPlayers(roster.channels.say.entities);
+
+	if (!anyoneAround && recentEvents.length < 1) return;
+	if (playersInSay === 0) return;
+	if (
+		roster.channels.say.count === 1 &&
+		normalizeName(roster.channels.say.sample?.[0]) === normalizeName(inhabitDisplayName ?? NPC_FALLBACK_NAME)
+	) {
+		return;
+	}
+
+	const now = Date.now();
+	if (lastHumanEventAt && now - lastHumanEventAt > HUMAN_ENGAGEMENT_WINDOW_MS) {
+		return;
+	}
+
+	const noRecentHuman =
+		!lastHumanEventAt || (lastMachineEventAt && lastMachineEventAt > lastHumanEventAt);
+	if (lastInboundSource === "machine" && noRecentHuman) {
+		if (!allowMachineResponse()) return;
+	}
+
+	const prompt = buildPerceptionPacket({
+		npcName: inhabitDisplayName ?? NPC_FALLBACK_NAME,
+		npcRole: "Shopkeeper",
+		world,
+		roster,
+		danger,
+		recentEvents,
+		memorySummary,
+	});
+
+	const raw = await callLLM(prompt);
+	const actions = parseActions(raw);
+
+	const MAX_ACTIONS = 3;
+	let emitted = 0;
+
+	if (!inhabitId) return;
+
+	for (const action of actions) {
+		if (emitted >= MAX_ACTIONS) break;
+		const gated = validateAndGate(action, roster, danger);
+
+		// TODO: Translate action -> server protocol message(s)
+		switch (gated.type) {
+			case "MOVE": {
+				const payload = parseMoveDirective(gated.direction);
+				if (payload) {
+					socket.emit("move", { ...payload, timestamp: Date.now() });
+					pushEvent(`move ${payload.method} ${payload.speed}`);
+					emitted += 1;
+				} else {
+					pushEvent(`move ignored (${gated.direction})`);
+				}
+				break;
+			}
+			case "SAY":
+			case "SHOUT":
+			case "EMOTE":
+			case "CFH": {
+				const channel = gated.type.toLowerCase();
+				const maxLen = channel === "cfh" ? 100 : channel === "shout" ? 200 : channel === "emote" ? 300 : 500;
+				const message = gated.text.slice(0, maxLen).trim();
+				if (!message) break;
+				socket.emit("inhabit_chat", { inhabitId, channel, message, timestamp: Date.now() });
+				pushEvent(`chat out ${channel}`);
+				emitted += 1;
+				break;
+			}
+			default:
+				break;
+		}
+	}
+}
+
+function parseMoveDirective(input: string):
+	| { method: "heading"; speed: string; heading?: number }
+	| { method: "compass"; speed: string; compass: string }
+	| null {
+	const raw = (input ?? "").trim();
+	if (!raw) return null;
+
+	const normalized = raw.replace(/\s+/g, " ").trim();
+	const parts = normalized.split(/[.\s]/).filter(Boolean);
+	const speedToken = parts[0]?.toLowerCase();
+	const directionToken = parts[1]?.toUpperCase();
+
+	const speed = speedToken && ["walk", "jog", "run", "stop"].includes(speedToken) ? speedToken : undefined;
+	const direction = directionToken ?? (speed ? undefined : parts[0]?.toUpperCase());
+
+	if ((speed ?? direction)?.toLowerCase() === "stop") {
+		return {
+			method: "heading",
+			speed: "stop",
+			...(typeof lastHeading === "number" ? { heading: lastHeading } : {}),
+		};
+	}
+
+	if (!direction) {
+		if (speed && typeof lastHeading === "number") {
+			return { method: "heading", speed, heading: lastHeading };
+		}
+		return null;
+	}
+
+	const compass = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+	if (compass.includes(direction)) {
+		return { method: "compass", speed: speed ?? "walk", compass: direction };
+	}
+
+	const asNumber = Number(direction);
+	if (Number.isFinite(asNumber)) {
+		const heading = ((asNumber % 360) + 360) % 360;
+		return { method: "heading", speed: speed ?? "walk", heading };
+	}
+
+	return null;
+}
+
+socket.on("disconnect", (reason) => {
+	console.warn("Disconnected:", reason);
+	scheduleReconnect(reason);
+});
+
+socket.on("connect_error", (err: any) => {
+	console.error("Connection error:", err?.message ?? err);
+	scheduleReconnect(err?.message ?? "connect_error");
+});
