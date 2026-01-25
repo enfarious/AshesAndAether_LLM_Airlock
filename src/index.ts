@@ -49,6 +49,11 @@ const MACHINE_COOLDOWNS_MS = [10_000, 30_000, 60_000, 180_000];
 const RECONNECT_BASE_MS = 5_000;
 const RECONNECT_STEP_ATTEMPTS = 3;
 const RECONNECT_MAX_MS = 300_000;
+const PROXIMITY_WATCHDOG_MS = 10 * 60_000;
+const PROXIMITY_QUERY_RADIUS = Number(process.env.AIRLOCK_PROXIMITY_RADIUS ?? 50);
+
+let lastProximityUpdateAt: number | undefined;
+let lastProximityQueryAt: number | undefined;
 
 const findEntity = (senderId: string | undefined, senderName: string | undefined) => {
 	const channels = Object.values(roster.channels);
@@ -122,6 +127,38 @@ function pushEvent(e: string) {
 	recentEvents.push(e);
 	if (recentEvents.length > 50) recentEvents = recentEvents.slice(-50);
 }
+
+function markProximityUpdate() {
+	lastProximityUpdateAt = Date.now();
+}
+
+function requestProximity(reason: string) {
+	if (!socket.connected) return;
+	if (!inhabitNpcId) return;
+	const now = Date.now();
+	if (lastProximityQueryAt && now - lastProximityQueryAt < PROXIMITY_WATCHDOG_MS) return;
+	lastProximityQueryAt = now;
+	socket.emit("get_proximity", {
+		entityId: inhabitNpcId,
+		radius: Number.isFinite(PROXIMITY_QUERY_RADIUS) ? PROXIMITY_QUERY_RADIUS : 50,
+	});
+	pushEvent(`get_proximity (${reason})`);
+}
+
+setInterval(() => {
+	const now = Date.now();
+	if (!socket.connected) return;
+	if (!inhabitNpcId) return;
+
+	if (!lastProximityUpdateAt) {
+		requestProximity("no_updates");
+		return;
+	}
+
+	if (now - lastProximityUpdateAt >= PROXIMITY_WATCHDOG_MS) {
+		requestProximity("stale_updates");
+	}
+}, 30_000);
 
 // --- Connect flow ---
 socket.on("connect", () => {
@@ -219,6 +256,7 @@ socket.on("proximity_roster", async (data: any) => {
 	} else if (typeof data?.dangerState === "boolean") {
 		danger = { danger: data.dangerState, reason: "proximity_roster" };
 	}
+	markProximityUpdate();
 	pushEvent(`proximity_roster say=${roster.channels.say.count} shout=${roster.channels.shout.count}`);
 	await thinkOnce();
 });
@@ -229,8 +267,16 @@ socket.on("proximity_roster_delta", async (data: any) => {
 	if (typeof dangerState === "boolean") {
 		danger = { danger: dangerState, reason: "proximity_roster_delta" };
 	}
+	markProximityUpdate();
 	pushEvent(`proximity_roster_delta say=${roster.channels.say.count} shout=${roster.channels.shout.count}`);
 	await thinkOnce();
+});
+
+socket.on("proximity_data", (data: any) => {
+	if (data?.nearby) {
+		markProximityUpdate();
+		pushEvent(`proximity_data count=${Array.isArray(data.nearby) ? data.nearby.length : 0}`);
+	}
 });
 
 // Optional future message
