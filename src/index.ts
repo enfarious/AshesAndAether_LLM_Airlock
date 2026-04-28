@@ -186,6 +186,24 @@ socket.on("handshake_ack", (data: any) => {
 	});
 });
 
+/** Retry counter for inhabit attempts.  Reset on success/revoke. */
+let inhabitRetries = 0;
+const MAX_INHABIT_RETRIES = 6;
+const INHABIT_RETRY_BASE_MS = 1500;
+
+function requestInhabit(): void {
+	if (!airlockSessionId) {
+		pushEvent("requestInhabit aborted — no airlockSessionId");
+		return;
+	}
+	socket.emit("inhabit_request", {
+		airlockSessionId,
+		npcId: AIRLOCK_NPC_ID,
+		npcTag: AIRLOCK_NPC_TAG,
+		intent: "companion",
+	});
+}
+
 socket.on("auth_success", (data: any) => {
 	pushEvent("auth_success");
 
@@ -195,12 +213,8 @@ socket.on("auth_success", (data: any) => {
 		return;
 	}
 
-	socket.emit("inhabit_request", {
-		airlockSessionId,
-		npcId: AIRLOCK_NPC_ID,
-		npcTag: AIRLOCK_NPC_TAG,
-		intent: "companion",
-	});
+	inhabitRetries = 0;
+	requestInhabit();
 });
 
 socket.on("world_entry", async (data: any) => {
@@ -229,16 +243,39 @@ socket.on("world_entry", async (data: any) => {
 	await thinkOnce();
 });
 
+let inhabitPingTimer: ReturnType<typeof setInterval> | undefined;
+
 socket.on("inhabit_granted", (data: any) => {
 	const payload = data?.payload ?? data;
 	inhabitId = payload?.inhabitId;
 	inhabitNpcId = payload?.npcId;
 	inhabitDisplayName = payload?.displayName;
+	inhabitRetries = 0;
 	pushEvent(`inhabit_granted ${inhabitDisplayName ?? inhabitNpcId ?? "unknown"}`);
+
+	// Keep the inhabit alive — ping every 60 seconds (TTL is 2 min per ping)
+	if (inhabitPingTimer) clearInterval(inhabitPingTimer);
+	inhabitPingTimer = setInterval(() => {
+		if (inhabitId && socket.connected) {
+			socket.emit("inhabit_ping", { inhabitId });
+		}
+	}, 60_000);
 });
 
 socket.on("inhabit_denied", (data: any) => {
-	pushEvent(`inhabit_denied ${data?.payload?.reason ?? data?.reason ?? "unknown"}`);
+	const reason = data?.payload?.reason ?? data?.reason ?? "unknown";
+	pushEvent(`inhabit_denied ${reason}`);
+	// Common causes are transient — zone server still initialising, NPC
+	// registry not yet populated, etc.  Back off and retry a few times so a
+	// flaky startup doesn't leave the NPC missing for the whole session.
+	if (inhabitRetries < MAX_INHABIT_RETRIES) {
+		inhabitRetries++;
+		const delay = INHABIT_RETRY_BASE_MS * inhabitRetries;
+		pushEvent(`inhabit retry ${inhabitRetries}/${MAX_INHABIT_RETRIES} in ${delay}ms`);
+		setTimeout(requestInhabit, delay);
+	} else {
+		pushEvent(`inhabit gave up after ${MAX_INHABIT_RETRIES} retries`);
+	}
 });
 
 socket.on("inhabit_revoked", (data: any) => {
@@ -246,6 +283,12 @@ socket.on("inhabit_revoked", (data: any) => {
 	inhabitId = undefined;
 	inhabitNpcId = undefined;
 	inhabitDisplayName = undefined;
+	if (inhabitPingTimer) { clearInterval(inhabitPingTimer); inhabitPingTimer = undefined; }
+
+	// Try to re-inhabit after a short delay so a transient zone restart
+	// doesn't permanently drop the NPC from the world.
+	inhabitRetries = 0;
+	setTimeout(requestInhabit, 2000);
 });
 
 // New message type you’re proposing
@@ -285,14 +328,15 @@ socket.on("danger_state", (data: any) => {
 	pushEvent(`danger_state=${danger.danger ? "YES" : "NO"}`);
 });
 
-const recordCommunication = (data: any) => {
+/** Returns true if the message was recorded, false if filtered (self-message, empty, etc.). */
+const recordCommunication = (data: any): boolean => {
 	const channel = data?.channel ?? data?.type ?? "say";
 	const sender = data?.sender ?? data?.senderName ?? "unknown";
 	const senderId = data?.senderId;
-	if (senderId && inhabitNpcId && senderId === inhabitNpcId) return;
-	if (inhabitDisplayName && normalizeName(sender) === normalizeName(inhabitDisplayName)) return;
+	if (senderId && inhabitNpcId && senderId === inhabitNpcId) return false;
+	if (inhabitDisplayName && normalizeName(sender) === normalizeName(inhabitDisplayName)) return false;
 	const message = data?.message ?? data?.content ?? "";
-	if (!message) return;
+	if (!message) return false;
 
 	const entity = findEntity(senderId, sender);
 	const senderKind = classifySender(entity);
@@ -307,6 +351,7 @@ const recordCommunication = (data: any) => {
 		lastInboundSource = "machine";
 	}
 	pushEvent(`chat ${channel} ${sender}: ${message}`);
+	return true;
 };
 
 socket.on("chat", (data: any) => {
@@ -315,6 +360,18 @@ socket.on("chat", (data: any) => {
 
 socket.on("communication", (data: any) => {
 	recordCommunication(data);
+});
+
+// Batched digest — gateway groups multiple player messages and sends them at once
+socket.on("communication_digest", async (data: any) => {
+	const messages = data?.messages;
+	if (!Array.isArray(messages) || messages.length === 0) return;
+	let recorded = 0;
+	for (const msg of messages) {
+		if (recordCommunication(msg)) recorded++;
+	}
+	// Only think if at least one non-self message was recorded
+	if (recorded > 0) await thinkOnce();
 });
 
 async function thinkOnce() {
@@ -358,7 +415,13 @@ async function thinkOnce() {
 		memorySummary,
 	});
 
-	const raw = await callLLM(prompt);
+	let raw: string;
+	try {
+		raw = await callLLM(prompt);
+	} catch (err: any) {
+		console.error(`[thinkOnce] LLM call failed: ${err?.message ?? err}`);
+		return;
+	}
 	const actions = parseActions(raw);
 
 	const MAX_ACTIONS = 3;
