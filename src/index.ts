@@ -518,3 +518,33 @@ socket.on("connect_error", (err: any) => {
 	console.error("Connection error:", err?.message ?? err);
 	scheduleReconnect(err?.message ?? "connect_error");
 });
+
+// Cross-service shutdown — gateway publishes SYSTEM_SHUTDOWN_COMMIT to the
+// `system:shutdown` Redis channel at T=0 of an admin /shutdown. We disconnect
+// the airlock socket cleanly and exit so the server's connection cleanup runs.
+// Separate redis client so this stays alive even if other airlock subsystems
+// are mid-teardown.
+(async () => {
+	try {
+		const { createClient } = await import("redis");
+		const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
+		const shutdownClient = createClient({ url: REDIS_URL });
+		shutdownClient.on("error", (err) => console.error("[AIRLOCK] shutdown-subscriber redis error", err));
+		await shutdownClient.connect();
+		await shutdownClient.subscribe("system:shutdown", async (raw: string) => {
+			try {
+				const msg = JSON.parse(raw) as { type?: string; payload?: { reason?: string } };
+				if (msg.type !== "system_shutdown_commit") return;
+				console.warn("[AIRLOCK] system shutdown received — tearing down", msg.payload?.reason);
+				try { socket.disconnect(); } catch { /* ignore */ }
+				try { await shutdownClient.quit(); } catch { /* ignore */ }
+				process.exit(0);
+			} catch (err) {
+				console.error("[AIRLOCK] failed to parse system shutdown message", err);
+			}
+		});
+		console.info("[AIRLOCK] subscribed to system:shutdown");
+	} catch (err) {
+		console.error("[AIRLOCK] failed to set up shutdown subscriber", err);
+	}
+})();

@@ -23,6 +23,15 @@ while ($true) {
 		Stop-Transcript | Out-Null
 	}
 
+	# Clean exit (code 0) = intentional shutdown — typically the
+	# cross-service /shutdown broadcast firing process.exit(0) inside
+	# index.ts. Don't restart; the rest of the stack is going down too.
+	# Non-zero exits = crash, keep the reconnect loop running.
+	if ($exitCode -eq 0) {
+		Write-Host "[AIRLOCK] clean exit (code 0) - intentional shutdown, not restarting." -ForegroundColor Green
+		break
+	}
+
 	# Stepwise exponential backoff to avoid tight restart loops.
 	$tier = [math]::Floor(($attempt - 1) / $stepAttempts)
 	$delaySeconds = [math]::Min($baseDelaySeconds * [math]::Pow(2, $tier), $maxDelaySeconds)
